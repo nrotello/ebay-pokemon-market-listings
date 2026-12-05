@@ -280,6 +280,107 @@ def total_price(item: dict[str, Any]) -> tuple[float | None, bool]:
     return base, False
 
 
+# ---------------------------------------------------------------- listing-detail verification
+SIGNED_DESC_RE = re.compile(r"\b(AUTOGRAPH\w*|SIGNED|HAND[\s-]?SIGNED|SIGNED\s+BY)\b", re.I)
+FLAG_RE = re.compile(r"\b(ALTERED|COUNTERFEIT|FAKE|REPRINT|PROXY|REPLICA|CUSTOM\s+CARD)\b", re.I)
+NEGATION_RE = re.compile(r"(?:\bNOT|\bNO|\bNON|\bNEVER|\bWITHOUT|\bUN)[\s-]*$", re.I)
+
+
+def strip_html(text: str) -> str:
+    text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text or "")
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", text))).strip()
+
+
+def has_flag(rx: re.Pattern, text: str) -> bool:
+    """True if rx matches and the match is not negated ("not signed", "non-japanese")."""
+    return any(not NEGATION_RE.search(text[max(0, m.start() - 12):m.start()]) for m in rx.finditer(text))
+
+
+def aspects_of(details: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for a in details.get("localizedAspects") or []:
+        if a.get("name") and a.get("value"):
+            out[norm(a["name"])] = str(a["value"])
+    for d in details.get("conditionDescriptors") or []:
+        vals = " ".join(str(v.get("content", "")) for v in d.get("values") or [])
+        if d.get("name") and vals:
+            out.setdefault(norm(d["name"]), vals)
+    return out
+
+
+def card_numbers(text: str, valid_totals: set[int]) -> set[str]:
+    """Card numbers a text asserts: 'n/total' with a plausible total, '#n', 'Card Number: n'."""
+    found = {str(int(m.group(1))) for m in re.finditer(r"(?<![\d/])(\d{1,3})\s*/\s*(\d{2,3})(?!\d)", text)
+             if int(m.group(2)) in valid_totals}
+    found |= {str(int(m)) for m in re.findall(r"(?:#|\bCARD\s*(?:NUMBER|NO\.?|#)\s*:?)\s*(\d{1,3})\b", text, re.I)}
+    return found
+
+
+def verify_details(token: str, cand: dict[str, Any], zip_code: str) -> str:
+    """Check the listing's description and item specifics against what we matched.
+
+    Returns "" when the listing passes, else a stats key. The description can only
+    reject a listing or confirm its card number; it never establishes the set."""
+    item, product = cand["item"], cand["product"]
+    headers = {"Authorization": f"Bearer {token}", "X-EBAY-C-MARKETPLACE-ID": "EBAY_US", "Accept": "application/json"}
+    if zip_code:
+        headers["X-EBAY-C-ENDUSERCTX"] = "contextualLocation=" + quote(f"country=US,zip={zip_code}", safe="")
+    try:
+        resp = requests.get(f"{EBAY_API}/buy/browse/v1/item/{quote(item['itemId'], safe='')}", headers=headers, timeout=30)
+        resp.raise_for_status()
+        details = resp.json()
+    except (requests.RequestException, ValueError, KeyError):
+        return "detail_unavailable"
+    text = strip_html(details.get("description", "") + " " + details.get("shortDescription", ""))
+    aspects = aspects_of(details)
+    totals = SETS[cand["set"]][2]
+
+    # Things that disqualify the listing outright.
+    if has_flag(SIGNED_DESC_RE, text):
+        return "rejected_description"
+    if has_flag(LANG_RE, text) or has_flag(FLAG_RE, text):
+        return "rejected_description"
+    lang = aspects.get("LANGUAGE", "")
+    if lang and "ENGLISH" not in norm(lang):
+        return "rejected_description"
+
+    # Item specifics must agree with the title-derived identity wherever eBay provides them.
+    set_aspect = aspects.get("SET", "")
+    if set_aspect and not re.search(SETS[cand["set"]][1], set_aspect, re.I):
+        return "failed_identity"
+    grader = next((v for k, v in aspects.items() if "GRADER" in k), "")
+    if grader and cand["company"] not in norm(grader).split() and cand["company"] not in grader.upper():
+        return "failed_identity"
+    grade = next((v for k, v in aspects.items() if k == "GRADE"), "")
+    if grade:
+        nums = re.findall(r"\d{1,2}(?:\.\d)?", grade)
+        if nums and nums[-1] != cand["grade"]:
+            return "failed_identity"
+    edition = norm(aspects.get("EDITION", ""))
+    if edition:
+        first = "1ST" in edition or "FIRST" in edition
+        if first != any("1ST EDITION" in t for t in product.tags):
+            return "failed_identity"
+
+    # The card number must appear in the title, specifics or description and agree with the product.
+    in_title, _ = parse_numbers(item.get("title", ""))
+    claimed = card_numbers(text + " " + aspects.get("CARD NUMBER", "") + " " + aspects.get("NUMBER", ""), totals)
+    if aspects.get("CARD NUMBER"):
+        claimed |= {str(int(n)) for n in re.findall(r"\d+", aspects["CARD NUMBER"].split("/")[0])}
+    if in_title is not None:
+        claimed.add(in_title)
+    if not claimed:
+        return "no_card_number"
+    stated = {str(int(m.group(1))) for m in re.finditer(r"(?<![\d/])(\d{1,3})\s*/\s*(\d{2,3})(?!\d)", text)
+              if int(m.group(2)) in totals}
+    if stated and product.number not in stated:
+        return "failed_identity"  # description names a different card number
+    if product.number not in claimed:
+        return "failed_identity"
+    cand["number_source"] = "title" if in_title is not None else "description/item specifics"
+    return ""
+
+
 # ---------------------------------------------------------------- scan
 def classify(item: dict[str, Any], stats: Counter) -> dict[str, Any] | None:
     """Apply every title-only filter. Returns a candidate dict or None (counted in stats)."""
@@ -383,8 +484,20 @@ def run_scan(args: argparse.Namespace, log) -> tuple[list[dict], list[dict], Cou
             deals.append(cand)
     deals.sort(key=lambda c: -c["discount"])
     review.sort(key=lambda c: -c["discount"])
-    stats["qualifying"] = len(deals)
-    return deals[:MAX_EMAIL_CARDS], review[:10], stats
+    # Only listings that passed set matching and the discount test get the (costlier) detail check.
+    verified: list[dict] = []
+    for cand in deals:
+        if len(verified) >= MAX_EMAIL_CARDS:
+            break
+        stats["detail_checked"] += 1
+        reason = verify_details(token, cand, zip_code)
+        if reason:
+            stats[reason] += 1
+            log(f"detail check rejected ({reason}): {cand['title']}")
+        else:
+            verified.append(cand)
+    stats["qualifying"] = len(verified)
+    return verified, review[:10], stats
 
 
 # ---------------------------------------------------------------- email
@@ -397,6 +510,8 @@ STAT_LABELS = [
     ("candidates", "Candidates evaluated"), ("pc_lookups", "PriceCharting product pages fetched"),
     ("no_pc_match", "No PriceCharting match"), ("ambiguous_pc_match", "Ambiguous PriceCharting match"),
     ("failed_identity", "Failed identity verification"), ("no_price_for_grade", "No price for required grade"),
+    ("detail_checked", "Listing pages checked"), ("rejected_description", "Rejected by description/specifics"),
+    ("no_card_number", "Skipped: no card number found"), ("detail_unavailable", "Listing page unavailable"),
     ("skipped_lookup_budget", "Skipped (lookup budget)"), ("not_below_market", "Not far enough below market"),
     ("suspicious_discount", "Held for review (too cheap)"), ("qualifying", "Qualifying cards"),
 ]
@@ -452,7 +567,7 @@ def build_email(deals: list[dict], review: list[dict], stats: Counter, args: arg
         parts.append(
             f"<tr><td style='padding:16px 0;border-top:1px solid #ccc'>{img_html}"
             f"<h3 style='margin:8px 0'>{e(d['title'])}</h3>"
-            f"<p style='margin:4px 0'>{d['company']} {d['grade']} &middot; {e(d['set'])} &middot; {e(d['product'].name)} #{e(d['product'].number)}</p>"
+            f"<p style='margin:4px 0'>Card number verified in {d.get('number_source','title')}.</p><p style='margin:4px 0'>{d['company']} {d['grade']} &middot; {e(d['set'])} &middot; {e(d['product'].name)} #{e(d['product'].number)}</p>"
             f"<p style='margin:4px 0'>eBay price: <b>${d['price']:,.2f}</b>{ship} &middot; PriceCharting: <b>${d['market']:,.2f}</b> &middot; "
             f"<b style='color:#080'>{d['discount']:.1f}% below market</b></p>"
             f"<p style='margin:4px 0;font-size:12px'>eBay: {e(item.get('itemWebUrl', ''))}<br>PriceCharting: {e(d['product'].url)}</p></td></tr>")
