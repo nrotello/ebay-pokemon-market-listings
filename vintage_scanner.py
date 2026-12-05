@@ -322,6 +322,10 @@ def verify_details(token: str, cand: dict[str, Any], zip_code: str) -> str:
     Returns "" when the listing passes, else a stats key. The description can only
     reject a listing or confirm its card number; it never establishes the set."""
     item, product = cand["item"], cand["product"]
+
+    def fail(key: str, why: str) -> str:
+        cand["reject_detail"] = why
+        return key
     headers = {"Authorization": f"Bearer {token}", "X-EBAY-C-MARKETPLACE-ID": "EBAY_US", "Accept": "application/json"}
     if zip_code:
         headers["X-EBAY-C-ENDUSERCTX"] = "contextualLocation=" + quote(f"country=US,zip={zip_code}", safe="")
@@ -336,31 +340,31 @@ def verify_details(token: str, cand: dict[str, Any], zip_code: str) -> str:
     totals = SETS[cand["set"]][2]
 
     # Things that disqualify the listing outright.
-    if has_flag(SIGNED_DESC_RE, text):
-        return "rejected_description"
-    if has_flag(LANG_RE, text) or has_flag(FLAG_RE, text):
-        return "rejected_description"
+    for rx in (SIGNED_DESC_RE, LANG_RE, FLAG_RE):
+        if has_flag(rx, text):
+            m = next(m for m in rx.finditer(text) if not NEGATION_RE.search(text[max(0, m.start() - 12):m.start()]))
+            return fail("rejected_description", f"description has '{text[max(0, m.start() - 40):m.end() + 40]}'")
     lang = aspects.get("LANGUAGE", "")
     if lang and "ENGLISH" not in norm(lang):
-        return "rejected_description"
+        return fail("rejected_description", f"language specific = {lang}")
 
     # Item specifics must agree with the title-derived identity wherever eBay provides them.
     set_aspect = aspects.get("SET", "")
     if set_aspect and not re.search(SETS[cand["set"]][1], set_aspect, re.I):
-        return "failed_identity"
+        return fail("failed_identity", f"Set specific = {set_aspect}")
     grader = next((v for k, v in aspects.items() if "GRADER" in k), "")
     if grader and cand["company"] not in norm(grader).split() and cand["company"] not in grader.upper():
-        return "failed_identity"
+        return fail("failed_identity", f"Grader specific = {grader}")
     grade = next((v for k, v in aspects.items() if k == "GRADE"), "")
     if grade:
         nums = re.findall(r"\d{1,2}(?:\.\d)?", grade)
         if nums and nums[-1] != cand["grade"]:
-            return "failed_identity"
+            return fail("failed_identity", f"Grade specific = {grade}")
     edition = norm(aspects.get("EDITION", ""))
     if edition:
         first = "1ST" in edition or "FIRST" in edition
         if first != any("1ST EDITION" in t for t in product.tags):
-            return "failed_identity"
+            return fail("failed_identity", f"Edition specific = {aspects.get('EDITION')} vs product tags {product.tags}")
 
     # The card number must appear in the title, specifics or description and agree with the product.
     in_title, _ = parse_numbers(item.get("title", ""))
@@ -374,9 +378,9 @@ def verify_details(token: str, cand: dict[str, Any], zip_code: str) -> str:
     stated = {str(int(m.group(1))) for m in re.finditer(r"(?<![\d/])(\d{1,3})\s*/\s*(\d{2,3})(?!\d)", text)
               if int(m.group(2)) in totals}
     if stated and product.number not in stated:
-        return "failed_identity"  # description names a different card number
+        return fail("failed_identity", f"description numbers {sorted(stated)} vs product #{product.number}")
     if product.number not in claimed:
-        return "failed_identity"
+        return fail("failed_identity", f"numbers found {sorted(claimed)} vs product #{product.number}")
     cand["number_source"] = "title" if in_title is not None else "description/item specifics"
     return ""
 
@@ -493,7 +497,7 @@ def run_scan(args: argparse.Namespace, log) -> tuple[list[dict], list[dict], Cou
         reason = verify_details(token, cand, zip_code)
         if reason:
             stats[reason] += 1
-            log(f"detail check rejected ({reason}): {cand['title']}")
+            log(f"detail check rejected ({reason}: {cand.get('reject_detail', '')}): {cand['title']}")
         else:
             verified.append(cand)
     stats["qualifying"] = len(verified)
