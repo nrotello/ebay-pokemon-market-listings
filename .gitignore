@@ -4,3 +4,4 @@
 .venv/
 __pycache__/
 *.xlsx
+scan_preview.eml
