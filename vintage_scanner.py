@@ -281,7 +281,8 @@ def total_price(item: dict[str, Any]) -> tuple[float | None, bool]:
 
 
 # ---------------------------------------------------------------- listing-detail verification
-SIGNED_DESC_RE = re.compile(r"\b(AUTOGRAPH\w*|SIGNED|HAND[\s-]?SIGNED|SIGNED\s+BY)\b", re.I)
+# Descriptions often carry the seller's store menu ("Autographs" category), so match only the past participle.
+SIGNED_DESC_RE = re.compile(r"\b(AUTOGRAPHED|HAND[\s-]?SIGNED|SIGNED(?:\s+BY)?)\b", re.I)
 FLAG_RE = re.compile(r"\b(ALTERED|COUNTERFEIT|FAKE|REPRINT|PROXY|REPLICA|CUSTOM\s+CARD)\b", re.I)
 NEGATION_RE = re.compile(r"(?:\bNOT|\bNO|\bNON|\bNEVER|\bWITHOUT|\bUN)[\s-]*$", re.I)
 
@@ -490,35 +491,61 @@ def run_scan(args: argparse.Namespace, log) -> tuple[list[dict], list[dict], Cou
     review.sort(key=lambda c: -c["discount"])
     # Only listings that passed set matching and the discount test get the (costlier) detail check.
     verified: list[dict] = []
+    stats["passed_discount"] = len(deals)
     for cand in deals:
         if len(verified) >= MAX_EMAIL_CARDS:
             break
         stats["detail_checked"] += 1
         reason = verify_details(token, cand, zip_code)
         if reason:
-            stats[reason] += 1
+            stats[STAGE3_KEYS.get(reason, reason)] += 1
             log(f"detail check rejected ({reason}: {cand.get('reject_detail', '')}): {cand['title']}")
         else:
             verified.append(cand)
+    stats["d_unchecked"] = len(deals) - stats["detail_checked"]
     stats["qualifying"] = len(verified)
     return verified, review[:10], stats
 
 
 # ---------------------------------------------------------------- email
-STAT_LABELS = [
-    ("retrieved_total", "eBay results retrieved"), ("duplicates_removed", "Duplicates removed"),
-    ("unique_listings", "Unique listings"), ("rejected_signed", "Rejected: signed/autographed"),
-    ("rejected_language", "Rejected: non-English"), ("rejected_lot_sealed_proxy", "Rejected: lot/sealed/proxy"),
-    ("rejected_grader_or_grade", "Rejected: grader/grade"), ("rejected_set_id", "Rejected: set not identified"),
-    ("rejected_set_conflict", "Rejected: conflicting/modern set"), ("rejected_no_price", "Rejected: no usable price"),
-    ("candidates", "Candidates evaluated"), ("pc_lookups", "PriceCharting product pages fetched"),
-    ("no_pc_match", "No PriceCharting match"), ("ambiguous_pc_match", "Ambiguous PriceCharting match"),
-    ("failed_identity", "Failed identity verification"), ("no_price_for_grade", "No price for required grade"),
-    ("detail_checked", "Listing pages checked"), ("rejected_description", "Rejected by description/specifics"),
-    ("no_card_number", "Skipped: no card number found"), ("detail_unavailable", "Listing page unavailable"),
-    ("skipped_lookup_budget", "Skipped (lookup budget)"), ("not_below_market", "Not far enough below market"),
-    ("suspicious_discount", "Held for review (too cheap)"), ("qualifying", "Qualifying cards"),
+# Footer funnel: each stage's lines add up to its total. Activity counts are listed separately.
+FUNNEL = [
+    ("Stage 1 - eBay listings -> candidates", "unique_listings", "Unique listings", [
+        ("rejected_signed", "signed/autographed"), ("rejected_language", "non-English"),
+        ("rejected_lot_sealed_proxy", "lot/sealed/proxy"), ("rejected_grader_or_grade", "grader/grade not accepted"),
+        ("rejected_set_id", "set not identified"), ("rejected_set_conflict", "conflicting/modern set"),
+        ("rejected_no_price", "no usable price"), ("candidates", "candidates kept")]),
+    ("Stage 2 - candidates -> PriceCharting price check", "candidates", "Candidates", [
+        ("no_pc_match", "no PriceCharting match"), ("ambiguous_pc_match", "ambiguous PriceCharting match"),
+        ("failed_identity", "failed identity verification"), ("no_price_for_grade", "no price for required grade"),
+        ("skipped_lookup_budget", "skipped (lookup budget)"), ("not_below_market", "not far enough below market"),
+        ("suspicious_discount", "held for review (too cheap)"), ("passed_discount", "passed to listing check")]),
+    ("Stage 3 - listing description/specifics check", "passed_discount", "Listings passed to check", [
+        ("d_identity", "specifics or card number mismatch"), ("d_description", "description red flag or non-English"),
+        ("d_no_number", "no card number found"), ("d_unavailable", "listing page unavailable"),
+        ("d_unchecked", "not checked (email already full)"), ("qualifying", "qualifying cards")]),
 ]
+ACTIVITY = [("retrieved_total", "eBay results retrieved"), ("duplicates_removed", "duplicates removed"),
+            ("pc_lookups", "PriceCharting product pages fetched")]
+STAGE3_KEYS = {"failed_identity": "d_identity", "rejected_description": "d_description",
+               "no_card_number": "d_no_number", "detail_unavailable": "d_unavailable"}
+
+
+def stats_text(stats: Counter) -> str:
+    lines = ["activity: " + ", ".join(f"{label} {stats[k]}" for k, label in ACTIVITY)]
+    for title, total_key, total_label, rows in FUNNEL:
+        lines.append(f"{title}: {total_label} {stats[total_key]} = " + " + ".join(f"{label} {stats[k]}" for k, label in rows))
+    return "\n".join(lines)
+
+
+def stats_html(stats: Counter) -> str:
+    out = ["<p style='font-size:11px;color:#555;margin:2px 0'><b>Activity:</b> " +
+           " &middot; ".join(f"{html.escape(label)}: {stats[k]}" for k, label in ACTIVITY) + "</p>"]
+    for title, total_key, total_label, rows in FUNNEL:
+        out.append(f"<p style='font-size:11px;color:#555;margin:2px 0'><b>{html.escape(title)}</b> &mdash; "
+                   f"{total_label}: {stats[total_key]} = " +
+                   " + ".join(f"{html.escape(label)}: {stats[k]}" for k, label in rows) + "</p>")
+    return "".join(out)
 
 
 def fetch_photo(url: str) -> bytes | None:
@@ -582,9 +609,7 @@ def build_email(deals: list[dict], review: list[dict], stats: Counter, args: arg
         for d in review:
             parts.append(f"<li>{e(d['title'])} &mdash; ${d['price']:,.2f} vs ${d['market']:,.2f} ({d['discount']:.0f}% below) {e(d['item'].get('itemWebUrl', ''))}</li>")
         parts.append("</ul>")
-    parts.append("<hr><p style='font-size:11px;color:#555'>" +
-                 " &middot; ".join(f"{label}: {stats[key]}" for key, label in STAT_LABELS) +
-                 "</p><p style='font-size:11px;color:#555'>PriceCharting values are reference estimates, not guaranteed resale prices. "
+    parts.append("<hr>" + stats_html(stats) + "<p style='font-size:11px;color:#555'>PriceCharting values are reference estimates, not guaranteed resale prices. "
                  "Titles are matched automatically; always check the photos and listing before buying.</p></body></html>")
     msg.set_content(f"{len(deals)} qualifying cards. Open in an HTML-capable mail client.")
     msg.add_alternative("".join(parts), subtype="html")
@@ -644,7 +669,7 @@ def main() -> int:
     except Exception as exc:  # report and still send whatever was verified
         error = f"{type(exc).__name__}: {exc}"
         print(f"Scan failed: {error}", file=sys.stderr)
-    log("; ".join(f"{label}={stats[key]}" for key, label in STAT_LABELS))
+    log("\n" + stats_text(stats))
     for d in deals:
         log(f"DEAL {d['discount']:.1f}% {d['company']} {d['grade']} ${d['price']:.2f} vs ${d['market']:.2f} {d['title']} {d['item'].get('itemWebUrl')}")
     for d in review:
