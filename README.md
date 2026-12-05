@@ -1,3 +1,15 @@
+# Vintage PSA/TAG deal scanner (`vintage_scanner.py`)
+
+Runs daily via GitHub Actions (`.github/workflows/daily-mewtwo-scan.yml`). It searches eBay (fixed-price, Pokemon singles category, newest first) for PSA and TAG graded cards (grades 7, 8, 9, 9.5, 10) from Base Set, Jungle, Fossil, Team Rocket, Gym Heroes, Gym Challenge and the four Neo sets, matches each listing to an exact PriceCharting product (set, name, card number, 1st Edition / Shadowless), and emails cards listed at least 10% (price + shipping) below the PriceCharting price for the same grade. PriceCharting prices are fetched fresh on every run.
+
+- Excluded: signed/autographed, non-English, lots/sealed/proxies, modern or conflicting sets, other graders, unmatched or ambiguous versions, grades with no PriceCharting price. Base Set cards whose title does not say Unlimited, Shadowless or 1st Edition are skipped because the version is ambiguous.
+- Listings more than 40% below market are never listed as deals; they appear in a "held for review" section (possible fakes or wrong versions).
+- Limits: listings from the last 3 days, 2 pages (200) per query, 400 PriceCharting product fetches, 20 cards per email. See the constants at the top of the script or the CLI flags (`--help`).
+- Test locally without sending: `python vintage_scanner.py --dry-run` (writes `scan_preview.eml`), or run the workflow manually with **Run workflow**.
+- The Mewtwo scanner below is unchanged and no longer scheduled.
+
+---
+
 # Pokémon eBay Deal Finder (MVP)
 
 Search active eBay US listings for Pokémon cards, compare each listing with a benchmark you provide, and export the results to an Excel workbook. The default query is `pikachu grey felt hat`. The run makes two separate **text-only** searches sorted by **newly listed first**: a graded pool (condition ID 2750) and a raw pool (condition ID 4000). Each pool searches up to 200 results.
